@@ -1,0 +1,329 @@
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index ea224ea..89876af 100644
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -7,6 +7,7 @@
+ #define VN_RENDERER_H
+ 
+ #include "vn_common.h"
++#include <unistd.h>
+ 
+ struct vn_renderer_shmem {
+    struct vn_refcount refcount;
+@@ -156,6 +157,10 @@ struct vn_renderer_bo_ops {
+    int (*export_dma_buf)(struct vn_renderer *renderer,
+                          struct vn_renderer_bo *bo);
+ 
++   int (*export_ahb_socket)(struct vn_renderer *renderer,
++                            struct vn_renderer_bo *bo,
++                            int sock_fd);
++
+    int (*export_sync_file)(struct vn_renderer *renderer,
+                            struct vn_renderer_bo *bo);
+ 
+@@ -367,6 +372,19 @@ vn_renderer_bo_export_dma_buf(struct vn_renderer *renderer,
+    return renderer->bo_ops.export_dma_buf(renderer, bo);
+ }
+ 
++static inline int
++vn_renderer_bo_export_ahb_socket(struct vn_renderer *renderer,
++                                 struct vn_renderer_bo *bo,
++                                 int sock_fd)
++{
++   if (!renderer->bo_ops.export_ahb_socket) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return -1;
++   }
++   return renderer->bo_ops.export_ahb_socket(renderer, bo, sock_fd);
++}
++
+ static inline int
+ vn_renderer_bo_export_sync_file(struct vn_renderer *renderer,
+                                 struct vn_renderer_bo *bo)
+diff --git a/src/virtio/vulkan/vn_renderer_vtest.c b/src/virtio/vulkan/vn_renderer_vtest.c
+index fc59d32..5ec9a2b 100644
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -25,6 +25,9 @@
+ 
+ #include "vn_renderer_internal.h"
+ 
++#ifndef VCMD_RESOURCE_EXPORT_AHB_SOCKET
++#define VCMD_RESOURCE_EXPORT_AHB_SOCKET 39
++#endif
+ #define VTEST_PCI_VENDOR_ID 0x1af4
+ #define VTEST_PCI_DEVICE_ID 0x1050
+ 
+@@ -661,6 +664,65 @@ vtest_bo_map(struct vn_renderer *renderer,
+    return bo->base.mmap_ptr;
+ }
+ 
++static int
++vtest_send_fd(struct vtest *vtest, int fd)
++{
++   char buf[1] = { 0 };
++   struct iovec iov = { .iov_base = buf, .iov_len = 1 };
++   char cmsg_buf[CMSG_SPACE(sizeof(int))];
++   memset(cmsg_buf, 0, sizeof(cmsg_buf));
++   struct msghdr msg = {
++      .msg_iov = &iov,
++      .msg_iovlen = 1,
++      .msg_control = cmsg_buf,
++      .msg_controllen = sizeof(cmsg_buf),
++   };
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET;
++   cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
++   ssize_t n;
++   do {
++      n = sendmsg(vtest->sock_fd, &msg, 0);
++   } while (n < 0 && errno == EINTR);
++   return n == 1 ? 0 : -1;
++}
++
++static int
++vtest_bo_export_ahb_socket(struct vn_renderer *renderer,
++                           struct vn_renderer_bo *_bo,
++                           int sock_fd)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++   const struct vtest_bo *bo = (struct vtest_bo *)_bo;
++   if (!bo || sock_fd < 0) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return -1;
++   }
++
++   uint32_t hdr[VTEST_HDR_SIZE] = {
++      [VTEST_CMD_LEN] = 1,
++      [VTEST_CMD_ID] = VCMD_RESOURCE_EXPORT_AHB_SOCKET,
++   };
++   uint32_t res_id = bo->base.res_id;
++   uint32_t resp[VTEST_HDR_SIZE + 1] = { 0 };
++
++   mtx_lock(&vtest->sock_mutex);
++   vtest_write(vtest, hdr, sizeof(hdr));
++   vtest_write(vtest, &res_id, sizeof(res_id));
++   int sret = vtest_send_fd(vtest, sock_fd);
++   close(sock_fd);
++   if (sret == 0)
++      vtest_read(vtest, resp, sizeof(resp));
++   mtx_unlock(&vtest->sock_mutex);
++
++   if (sret != 0 || resp[VTEST_CMD_ID] != VCMD_RESOURCE_EXPORT_AHB_SOCKET)
++      return -1;
++   return resp[VTEST_CMD_DATA_START] == 0 ? 0 : -(int)resp[VTEST_CMD_DATA_START];
++}
++
+ static int
+ vtest_bo_export_dma_buf(struct vn_renderer *renderer,
+                         struct vn_renderer_bo *_bo)
+@@ -1033,6 +1095,7 @@ vtest_init(struct vtest *vtest)
+    vtest->base.bo_ops.create_from_dma_buf = NULL;
+    vtest->base.bo_ops.destroy = vtest_bo_destroy;
+    vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
++   vtest->base.bo_ops.export_ahb_socket = vtest_bo_export_ahb_socket;
+    vtest->base.bo_ops.export_sync_file =
+       vn_renderer_bo_export_sync_file_internal;
+    vtest->base.bo_ops.map = vtest_bo_map;
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index e73ab48..f6451c5 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -14,6 +14,7 @@
+ #include "wsi_common_entrypoints.h"
+ 
+ #include "vn_device.h"
++#include "vn_device_memory.h"
+ #include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+@@ -128,6 +129,19 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+       &physical_dev->instance->base.vk, pName);
+ }
+ 
++static int
++vn_wsi_export_ahb_socket(VkDevice device, VkDeviceMemory memory, int sock_fd)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_device_memory *mem = vn_device_memory_from_handle(memory);
++   if (!dev || !mem || !mem->base_bo) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return -1;
++   }
++   return vn_renderer_bo_export_ahb_socket(dev->renderer, mem->base_bo, sock_fd);
++}
++
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+@@ -189,6 +203,7 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+    physical_dev->wsi_device.supports_scanout = false;
+    physical_dev->wsi_device.supports_modifiers =
+       physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
++   physical_dev->wsi_device.export_ahb_socket = vn_wsi_export_ahb_socket;
+    physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
+ 
+    return VK_SUCCESS;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 803d140..1854648 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -250,7 +250,10 @@ struct wsi_device {
+    WSI_CB(WaitSemaphores);
+ #undef WSI_CB
+ 
+-    struct wsi_interface *                  wsi[VK_ICD_WSI_PLATFORM_MAX];
++    /* Optional Termux:X11 AHardwareBuffer socket export hook (modifiers 1255/1256/1257). */
++   int (*export_ahb_socket)(VkDevice device, VkDeviceMemory memory, int sock_fd);
++
++   struct wsi_interface *                  wsi[VK_ICD_WSI_PLATFORM_MAX];
+ };
+ 
+ typedef PFN_vkVoidFunction (VKAPI_PTR *WSI_FN_GetPhysicalDeviceProcAddr)(VkPhysicalDevice physicalDevice, const char* pName);
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index 630d309..7e176ed 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -39,6 +39,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
++#include <sys/socket.h>
+ #include <errno.h>
+ #include <string.h>
+ #include <fcntl.h>
+@@ -1238,10 +1239,16 @@ struct x11_present_timing_entry {
+ };
+ #define X11_SWAPCHAIN_REFRESH_RATE_WINDOW_SIZE 16
+ 
++#define LORIE_AHARDWAREBUFFER_SOCKET_FD 1255u
++#define LORIE_AHARDWAREBUFFER_FLIPPED_SOCKET_FD 1256u
++#define LORIE_AHARDWAREBUFFER_SOCKET_FD_RGBA 1257u
++
+ struct x11_swapchain {
+    struct wsi_swapchain                        base;
+ 
+    bool                                         has_dri3_modifiers;
++   bool                                         has_termux_ahb;
++   VkFormat                                     image_format;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
+    bool                                         msc_estimate_is_stable;
+@@ -2662,7 +2669,50 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+    }
+    image->pixmap = xcb_generate_id(chain->conn);
+ 
+-   if (image->base.drm_modifier != DRM_FORMAT_MOD_INVALID) {
++   bool termux_ahb_sent = false;
++   if (chain->has_termux_ahb && chain->base.wsi->export_ahb_socket &&
++       chain->has_dri3_modifiers) {
++      const char *zc_env = getenv("TX11_AHB_ZERO_COPY");
++      if (!zc_env || strcmp(zc_env, "0") != 0) {
++         int sp[2] = { -1, -1 };
++         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0) {
++            int erc = chain->base.wsi->export_ahb_socket(
++               device_h, image->base.memory, sp[1]);
++            if (erc == 0) {
++               const char *flip_env = getenv("TX11_AHB_FLIPPED");
++               const char *rgba_env = getenv("TX11_AHB_RGBA");
++               bool want_flip = flip_env && flip_env[0] != '\0' && strcmp(flip_env, "0") != 0;
++               bool allow_rgba = !rgba_env || strcmp(rgba_env, "0") != 0;
++               bool is_rgba = chain->image_format == VK_FORMAT_R8G8B8A8_UNORM ||
++                              chain->image_format == VK_FORMAT_R8G8B8A8_SRGB;
++               uint64_t mod = want_flip ? LORIE_AHARDWAREBUFFER_FLIPPED_SOCKET_FD
++                            : (is_rgba && allow_rgba) ? LORIE_AHARDWAREBUFFER_SOCKET_FD_RGBA
++                                                      : LORIE_AHARDWAREBUFFER_SOCKET_FD;
++               int fds[4] = { sp[0], -1, -1, -1 };
++               cookie =
++                  xcb_dri3_pixmap_from_buffers_checked(chain->conn,
++                                                       image->pixmap,
++                                                       chain->window,
++                                                       1,
++                                                       pCreateInfo->imageExtent.width,
++                                                       pCreateInfo->imageExtent.height,
++                                                       image->base.row_pitches[0],
++                                                       image->base.offsets[0],
++                                                       0, 0, 0, 0, 0, 0,
++                                                       chain->depth, bpp,
++                                                       mod,
++                                                       fds);
++               termux_ahb_sent = true;
++            } else {
++               close(sp[0]);
++            }
++         }
++      }
++   }
++
++   if (termux_ahb_sent) {
++      /* pixmap_from_buffers took ownership of sp[0]. */
++   } else if (image->base.drm_modifier != DRM_FORMAT_MOD_INVALID) {
+       /* If the image has a modifier, we must have DRI3 v1.2. */
+       assert(chain->has_dri3_modifiers);
+ 
+@@ -2835,6 +2885,7 @@ wsi_x11_get_dri3_modifiers(struct wsi_x11_connection *wsi_conn,
+                            uint8_t depth, uint8_t bpp,
+                            uint64_t **modifiers_in, uint32_t *num_modifiers_in,
+                            uint32_t *num_tranches_in,
++                           bool *out_has_termux_ahb,
+                            const VkAllocationCallbacks *pAllocator)
+ {
+    if (!wsi_conn->has_dri3_modifiers)
+@@ -2892,7 +2943,19 @@ wsi_x11_get_dri3_modifiers(struct wsi_x11_connection *wsi_conn,
+       n++;
+    }
+ 
++   if (out_has_termux_ahb)
++      *out_has_termux_ahb = false;
+    for (int i = 0; i < n; i++) {
++      for (uint32_t j = 0; j < counts[i]; j++) {
++         if (modifiers[i][j] == LORIE_AHARDWAREBUFFER_SOCKET_FD ||
++             modifiers[i][j] == LORIE_AHARDWAREBUFFER_FLIPPED_SOCKET_FD ||
++             modifiers[i][j] == LORIE_AHARDWAREBUFFER_SOCKET_FD_RGBA) {
++            if (out_has_termux_ahb)
++               *out_has_termux_ahb = true;
++            /* Present DRM_FORMAT_MOD_LINEAR to Mesa image creation; socket export happens in x11_image_init. */
++            modifiers[i][j] = DRM_FORMAT_MOD_LINEAR;
++         }
++      }
+       modifiers_in[i] = modifiers[i];
+       num_modifiers_in[i] = counts[i];
+    }
+@@ -2950,6 +3013,7 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
+    wsi_x11_get_dri3_modifiers(wsi_conn, chain->conn, chain->window, bit_depth, 32,
+                               modifiers, num_modifiers,
+                               &drm_image_params.num_modifier_lists,
++                              NULL,
+                               vk_default_allocator());
+ 
+    drm_image_params.num_modifiers = num_modifiers;
+@@ -3202,6 +3266,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_modifiers[2] = {0, 0};
+ #endif
++   bool detected_termux_ahb = false;
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
+@@ -3229,6 +3294,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+          wsi_x11_get_dri3_modifiers(wsi_conn, conn, window, bit_depth, 32,
+                                     modifiers, num_modifiers,
+                                     &drm_image_params.num_modifier_lists,
++                                    &detected_termux_ahb,
+                                     pAllocator);
+          drm_image_params.num_modifiers = num_modifiers;
+          drm_image_params.modifiers = (const uint64_t **)modifiers;
+@@ -3275,6 +3341,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->last_present_msc = 0;
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
++   chain->has_termux_ahb = detected_termux_ahb;
++   chain->image_format = pCreateInfo->imageFormat;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+    chain->has_reliable_msc = !wsi_conn->is_xwayland;

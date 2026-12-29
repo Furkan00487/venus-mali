@@ -1,0 +1,363 @@
+name: Build venus-mali
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'poc/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MESA_VERSION: "26.2.8"
+  VIRGL_VERSION: "1.3.0"
+  EPOXY_VERSION: "1.5.10"
+  TERMUX_PREFIX: "/data/data/com.termux/files/usr"
+  CPU_FLAGS: "-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78"
+
+jobs:
+  mesa-virtio:
+    name: Build Mesa Venus ICD (native arm64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache apt packages and pip wheels (mesa)
+        id: cache_mesa_deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/venus-mali-cache/mesa-debs
+            ${{ runner.temp }}/venus-mali-cache/mesa-pip
+          key: deps-mesa-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            deps-mesa-${{ runner.os }}-${{ runner.arch }}-v1-
+
+      - name: Install build dependencies
+        env:
+          DEB_DIR: ${{ runner.temp }}/venus-mali-cache/mesa-debs
+          PIP_DIR: ${{ runner.temp }}/venus-mali-cache/mesa-pip
+          CACHE_HIT: ${{ steps.cache_mesa_deps.outputs.cache-hit }}
+        run: |
+          mkdir -p "$DEB_DIR" "$PIP_DIR"
+          PKGS=(
+            bison ccache flex glslang-tools libdrm-dev libelf-dev libexpat1-dev
+            libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev
+            libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev
+            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev
+            libxrandr-dev libxshmfence-dev libzstd-dev ninja-build
+            python3-mako python3-packaging python3-pip zlib1g-dev
+          )
+          if [ "$CACHE_HIT" = "true" ] && compgen -G "$DEB_DIR/*.deb" > /dev/null; then
+            echo "Installing cached .deb packages (skipping apt-get update)..."
+            sudo dpkg -i "$DEB_DIR"/*.deb || {
+              sudo apt-get update -o Acquire::Languages=none
+              sudo apt-get install -f -y --no-install-recommends
+            }
+          else
+            sudo apt-get update -o Acquire::Languages=none
+            sudo apt-get install -y --no-install-recommends --no-upgrade \
+              -o Dir::Cache::archives="$DEB_DIR" "${PKGS[@]}"
+            rm -f "$DEB_DIR/lock" && rm -rf "$DEB_DIR/partial"
+          fi
+          if [ "$CACHE_HIT" = "true" ] && compgen -G "$PIP_DIR/*" > /dev/null; then
+            sudo pip3 install --break-system-packages --no-index --find-links="$PIP_DIR" 'meson>=1.6'
+          else
+            pip3 download -d "$PIP_DIR" 'meson>=1.6'
+            sudo pip3 install --break-system-packages --no-index --find-links="$PIP_DIR" 'meson>=1.6'
+          fi
+
+      - name: Cache Mesa source tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/venus-mali-cache/src/mesa-${{ env.MESA_VERSION }}.tar.xz
+          key: src-mesa-${{ env.MESA_VERSION }}
+
+      - name: Download Mesa source
+        env:
+          SRC_DIR: ${{ runner.temp }}/venus-mali-cache/src
+        run: |
+          mkdir -p "$SRC_DIR"
+          if [ ! -f "$SRC_DIR/mesa-${MESA_VERSION}.tar.xz" ]; then
+            curl -fsSL -o "$SRC_DIR/mesa-${MESA_VERSION}.tar.xz" \
+              "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz"
+          fi
+          mkdir -p mesa-src
+          tar -xf "$SRC_DIR/mesa-${MESA_VERSION}.tar.xz" --strip-components=1 -C mesa-src
+
+      - name: Apply Mesa patches
+        run: |
+          cd mesa-src
+          for p in "$GITHUB_WORKSPACE"/patches/mesa/*.patch; do
+            echo "Applying $(basename "$p")..."
+            patch -p1 < "$p"
+          done
+
+      - name: Cache ccache (mesa)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-mesa-${{ runner.arch }}-${{ env.MESA_VERSION }}-${{ hashFiles('patches/mesa/**', '.github/workflows/build.yml') }}
+          restore-keys: |
+            ccache-mesa-${{ runner.arch }}-${{ env.MESA_VERSION }}-
+
+      - name: Configure and build libvulkan_virtio.so
+        run: |
+          ccache --zero-stats || true
+          CC="ccache gcc" CXX="ccache g++" meson setup build-mesa mesa-src \
+            --prefix="$PWD/stage-virtio" \
+            --libdir=lib \
+            -Dbuildtype=release \
+            -Db_lto=false \
+            -Dplatforms=x11 \
+            -Dvulkan-drivers=virtio \
+            -Dgallium-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dvideo-codecs= \
+            -Dandroid-stub=false \
+            -Dc_args="${CPU_FLAGS}" \
+            -Dcpp_args="${CPU_FLAGS}"
+          ninja -C build-mesa -j"$(nproc)"
+          ninja -C build-mesa install
+          ccache --show-stats || true
+
+      - name: Package install-virtio
+        run: |
+          mkdir -p install-virtio/lib install-virtio/share/vulkan/icd.d
+          cp -L stage-virtio/lib/libvulkan_virtio.so install-virtio/lib/libvulkan_virtio.so
+          strip --strip-unneeded install-virtio/lib/libvulkan_virtio.so
+          cat > install-virtio/share/vulkan/icd.d/virtio_icd.aarch64.json << 'EOF'
+          {
+              "ICD": {
+                  "api_version": "1.3.0",
+                  "library_path": "/data/data/com.termux/files/home/work/venus-mali/install-virtio/lib/libvulkan_virtio.so"
+              },
+              "file_format_version": "1.0.0"
+          }
+          EOF
+          (cd install-virtio && find . -type f ! -name sha256sums.txt | sort | xargs sha256sum > sha256sums.txt && cat sha256sums.txt)
+          file install-virtio/lib/libvulkan_virtio.so
+          readelf -d install-virtio/lib/libvulkan_virtio.so | grep NEEDED || true
+
+      - name: Upload install-virtio artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-virtio
+          path: install-virtio/
+          if-no-files-found: error
+
+  virglrenderer-android:
+    name: Build virglrenderer (Android NDK arm64 API 26)
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Android NDK
+        id: setup_ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Cache apt packages (virglrenderer)
+        id: cache_virgl_deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/venus-mali-cache/virgl-debs
+          key: deps-virgl-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            deps-virgl-${{ runner.os }}-${{ runner.arch }}-v1-
+
+      - name: Install host build tools
+        env:
+          DEB_DIR: ${{ runner.temp }}/venus-mali-cache/virgl-debs
+          CACHE_HIT: ${{ steps.cache_virgl_deps.outputs.cache-hit }}
+        run: |
+          mkdir -p "$DEB_DIR"
+          PKGS=(ccache libdrm-dev libgbm-dev meson ninja-build)
+          if [ "$CACHE_HIT" = "true" ] && compgen -G "$DEB_DIR/*.deb" > /dev/null; then
+            echo "Installing cached .deb packages (skipping apt-get update)..."
+            sudo dpkg -i "$DEB_DIR"/*.deb || {
+              sudo apt-get update -o Acquire::Languages=none
+              sudo apt-get install -f -y --no-install-recommends
+            }
+          else
+            sudo apt-get update -o Acquire::Languages=none
+            sudo apt-get install -y --no-install-recommends --no-upgrade \
+              -o Dir::Cache::archives="$DEB_DIR" "${PKGS[@]}"
+            rm -f "$DEB_DIR/lock" && rm -rf "$DEB_DIR/partial"
+          fi
+
+      - name: Cache virglrenderer and libepoxy tarballs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/venus-mali-cache/src/virglrenderer-${{ env.VIRGL_VERSION }}.tar.gz
+            ${{ runner.temp }}/venus-mali-cache/src/libepoxy-${{ env.EPOXY_VERSION }}.tar.gz
+          key: src-virgl-${{ env.VIRGL_VERSION }}-epoxy-${{ env.EPOXY_VERSION }}
+
+      - name: Download virglrenderer and libepoxy sources
+        env:
+          SRC_DIR: ${{ runner.temp }}/venus-mali-cache/src
+        run: |
+          mkdir -p "$SRC_DIR"
+          if [ ! -f "$SRC_DIR/virglrenderer-${VIRGL_VERSION}.tar.gz" ]; then
+            curl -fsSL -o "$SRC_DIR/virglrenderer-${VIRGL_VERSION}.tar.gz" \
+              "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/virglrenderer-${VIRGL_VERSION}/virglrenderer-virglrenderer-${VIRGL_VERSION}.tar.gz"
+          fi
+          if [ ! -f "$SRC_DIR/libepoxy-${EPOXY_VERSION}.tar.gz" ]; then
+            curl -fsSL -o "$SRC_DIR/libepoxy-${EPOXY_VERSION}.tar.gz" \
+              "https://github.com/anholt/libepoxy/archive/refs/tags/${EPOXY_VERSION}.tar.gz"
+          fi
+          mkdir -p virgl-src
+          tar -xf "$SRC_DIR/virglrenderer-${VIRGL_VERSION}.tar.gz" --strip-components=1 -C virgl-src
+          mkdir -p virgl-src/subprojects/libepoxy
+          tar -xf "$SRC_DIR/libepoxy-${EPOXY_VERSION}.tar.gz" --strip-components=1 -C virgl-src/subprojects/libepoxy
+
+      - name: Apply Termux and venus-mali patches
+        run: |
+          cd virgl-src
+          for p in "$GITHUB_WORKSPACE"/patches/virglrenderer-termux/*.patch; do
+            echo "Applying termux/$(basename "$p")..."
+            patch -p1 --batch < "$p"
+          done
+          for p in "$GITHUB_WORKSPACE"/patches/virglrenderer/*.patch; do
+            echo "Applying venus-mali/$(basename "$p")..."
+            patch -p1 --batch < "$p"
+          done
+
+      - name: Create pkg-config shim and Android cross-file
+        env:
+          NDK_ROOT: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          TC="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p android-pc android-include
+          # Copy only gbm/drm headers so pkg-config does not strip -I/usr/include or leak glibc headers
+          cp /usr/include/gbm*.h /usr/include/xf86drm*.h android-include/
+          cp -r /usr/include/libdrm android-include/
+          # Expose header-only pkg-config shims (android mode uses AHardwareBuffer instead of drm/gbm calls)
+          cat > android-pc/libdrm.pc << EOF
+          prefix=${PWD}/android-include
+          includedir=${PWD}/android-include
+          Name: libdrm
+          Description: Userspace interface to kernel DRM services (headers)
+          Version: 2.4.120
+          Cflags: -I\${includedir} -I\${includedir}/libdrm
+          EOF
+          cat > android-pc/gbm.pc << EOF
+          prefix=${PWD}/android-include
+          includedir=${PWD}/android-include
+          Name: gbm
+          Description: Generic Buffer Management (headers)
+          Version: 24.0.0
+          Cflags: -I\${includedir}
+          EOF
+          cat > android-arm64.cross << EOF
+          [binaries]
+          c = ['ccache', '${TC}/bin/aarch64-linux-android26-clang']
+          cpp = ['ccache', '${TC}/bin/aarch64-linux-android26-clang++']
+          ar = '${TC}/bin/llvm-ar'
+          strip = '${TC}/bin/llvm-strip'
+          pkg-config = '/usr/bin/pkg-config'
+
+          [built-in options]
+          c_args = ['${CPU_FLAGS// /\', \'}', '-flto=thin', '-DTERMUX_PREFIX="${TERMUX_PREFIX}"', '-Wno-error=gnu-offsetof-extensions', '-D__TERMUX__']
+          cpp_args = ['${CPU_FLAGS// /\', \'}', '-flto=thin', '-DTERMUX_PREFIX="${TERMUX_PREFIX}"', '-D__TERMUX__']
+          c_link_args = ['-flto=thin', '-landroid', '-Wl,-rpath=\$ORIGIN', '-Wl,-rpath=${TERMUX_PREFIX}/lib']
+          cpp_link_args = ['-flto=thin', '-landroid', '-Wl,-rpath=\$ORIGIN', '-Wl,-rpath=${TERMUX_PREFIX}/lib']
+
+          [properties]
+          pkg_config_libdir = '${PWD}/android-pc'
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+          cat android-arm64.cross
+
+      - name: Cache ccache (virglrenderer)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-virgl-${{ env.VIRGL_VERSION }}-${{ hashFiles('patches/virglrenderer*/**', '.github/workflows/build.yml') }}
+          restore-keys: |
+            ccache-virgl-${{ env.VIRGL_VERSION }}-
+
+      - name: Configure and build virglrenderer
+        env:
+          NDK_ROOT: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          ccache --zero-stats || true
+          meson setup build-virgl virgl-src \
+            --cross-file="$PWD/android-arm64.cross" \
+            --prefix="$PWD/stage-virgl" \
+            --libdir=lib \
+            --libexecdir=libexec/virglrenderer \
+            -Dbuildtype=release \
+            -Dplatforms=egl \
+            -Dvenus=true \
+            -Dminigbm_allocation=false \
+            -Dvulkan-dload=true \
+            -Drender-server-worker=process \
+            -Dtests=false
+          ninja -C build-virgl -j"$(nproc)"
+          ninja -C build-virgl install
+          ccache --show-stats || true
+
+      - name: Package install-virgl
+        env:
+          NDK_ROOT: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          STRIP="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          mkdir -p install-virgl/bin install-virgl/libexec install-virgl/lib
+          cp -L stage-virgl/bin/virgl_test_server install-virgl/bin/virgl_test_server
+          cp -L stage-virgl/libexec/virglrenderer/virgl_render_server install-virgl/libexec/virgl_render_server
+          cp -L stage-virgl/lib/libvirglrenderer.so install-virgl/lib/libvirglrenderer.so
+          # Also place libvirglrenderer.so next to binaries for $ORIGIN rpath resolution
+          cp -L stage-virgl/lib/libvirglrenderer.so install-virgl/bin/libvirglrenderer.so
+          cp -L stage-virgl/lib/libvirglrenderer.so install-virgl/libexec/libvirglrenderer.so
+          "$STRIP" --strip-unneeded \
+            install-virgl/bin/virgl_test_server \
+            install-virgl/libexec/virgl_render_server \
+            install-virgl/lib/libvirglrenderer.so \
+            install-virgl/bin/libvirglrenderer.so \
+            install-virgl/libexec/libvirglrenderer.so
+          cat > install-virgl/libexec/virgl_render_server_wrapper.sh << 'EOF'
+          #!/data/data/com.termux/files/usr/bin/bash
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export LD_LIBRARY_PATH="${SCRIPT_DIR}/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export VK_ICD_FILENAMES="/data/data/com.termux/files/usr/share/vulkan/icd.d/wrapper_icd.aarch64.json"
+          export VK_DRIVER_FILES="/data/data/com.termux/files/usr/share/vulkan/icd.d/wrapper_icd.aarch64.json"
+          exec -a virgl_test_server_android "${SCRIPT_DIR}/virgl_render_server" "$@"
+          EOF
+          chmod +x install-virgl/libexec/virgl_render_server_wrapper.sh
+          (cd install-virgl && find . -type f ! -name sha256sums.txt | sort | xargs sha256sum > sha256sums.txt && cat sha256sums.txt)
+          file install-virgl/bin/virgl_test_server install-virgl/libexec/virgl_render_server install-virgl/lib/libvirglrenderer.so
+
+      - name: Upload install-virgl artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-virgl
+          path: install-virgl/
+          if-no-files-found: error

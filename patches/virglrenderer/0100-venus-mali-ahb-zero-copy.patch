@@ -1,0 +1,936 @@
+diff --git a/server/render_context.c b/server/render_context.c
+index b44b5b5..998a786 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -79,6 +79,22 @@ render_context_dispatch_destroy_resource(struct render_context *ctx,
+    return true;
+ }
+ 
++static bool
++render_context_dispatch_export_ahb_socket(struct render_context *ctx,
++                                          const union render_context_op_request *req,
++                                          const int *fds,
++                                          int fd_count)
++{
++   struct render_context_op_export_ahb_socket_reply reply = { .ok = 0 };
++   if (fd_count == 1 && fds[0] >= 0) {
++      reply.ok = render_state_export_ahb_socket(
++                    ctx->ctx_id, req->export_ahb_socket.res_id, fds[0])
++                    ? 1u
++                    : 0u;
++   }
++   return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
++}
++
+ static bool
+ render_context_dispatch_import_resource(struct render_context *ctx,
+                                         const union render_context_op_request *request,
+@@ -192,6 +208,7 @@ static const struct render_context_dispatch_entry
+       RENDER_CONTEXT_DISPATCH(DESTROY_RESOURCE, destroy_resource, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_CMD, submit_cmd, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_FENCE, submit_fence, 0),
++      RENDER_CONTEXT_DISPATCH(EXPORT_AHB_SOCKET, export_ahb_socket, 1),
+ #undef RENDER_CONTEXT_DISPATCH
+    };
+ 
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index 7e38ac0..70b501f 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -39,6 +39,7 @@ enum render_context_op {
+    RENDER_CONTEXT_OP_DESTROY_RESOURCE,
+    RENDER_CONTEXT_OP_SUBMIT_CMD,
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
++   RENDER_CONTEXT_OP_EXPORT_AHB_SOCKET,
+ 
+    RENDER_CONTEXT_OP_COUNT,
+ };
+@@ -177,6 +178,16 @@ struct render_context_op_destroy_resource_request {
+    uint32_t res_id;
+ };
+ 
++struct render_context_op_export_ahb_socket_request {
++   struct render_context_op_header header;
++   uint32_t res_id;
++   /* followed by 1 socketpair fd */
++};
++
++struct render_context_op_export_ahb_socket_reply {
++   uint32_t ok;
++};
++
+ /* Submit a small command stream to the context.
+  *
+  * The size limit depends on the socket type.  Currently, SOCK_SEQPACKET is
+@@ -215,6 +226,7 @@ union render_context_op_request {
+    struct render_context_op_create_resource_request create_resource;
+    struct render_context_op_import_resource_request import_resource;
+    struct render_context_op_destroy_resource_request destroy_resource;
++   struct render_context_op_export_ahb_socket_request export_ahb_socket;
+    struct render_context_op_submit_cmd_request submit_cmd;
+    struct render_context_op_submit_fence_request submit_fence;
+ };
+diff --git a/server/render_state.c b/server/render_state.c
+index 715f85e..5577431 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -247,3 +247,10 @@ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+    SCOPE_LOCK_RENDERER();
+    vkr_renderer_destroy_resource(ctx_id, res_id);
+ }
++
++bool
++render_state_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd)
++{
++   SCOPE_LOCK_RENDERER();
++   return vkr_renderer_export_ahb_socket(ctx_id, res_id, sock_fd);
++}
+diff --git a/server/render_state.h b/server/render_state.h
+index 98de272..2e449dd 100644
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -53,4 +53,7 @@ render_state_import_resource(uint32_t ctx_id,
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
++bool
++render_state_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd);
++
+ #endif /* RENDER_STATE_H */
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index dc23ef5..f19e9a7 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -332,6 +332,29 @@ add_required_seals_to_fd(int fd)
+ #endif
+ }
+ 
++int
++proxy_context_export_ahb_socket(struct virgl_context *base,
++                                uint32_t res_id,
++                                int sock_fd)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   const struct render_context_op_export_ahb_socket_request req = {
++      .header.op = RENDER_CONTEXT_OP_EXPORT_AHB_SOCKET,
++      .res_id = res_id,
++   };
++   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req),
++                                           &sock_fd, 1)) {
++      close(sock_fd);
++      return -EIO;
++   }
++   close(sock_fd);
++
++   struct render_context_op_export_ahb_socket_reply reply = { .ok = 0 };
++   if (!proxy_socket_receive_reply(&ctx->socket, &reply, sizeof(reply)))
++      return -EIO;
++   return reply.ok ? 0 : -ENOENT;
++}
++
+ static int
+ proxy_context_get_blob(struct virgl_context *base,
+                        uint32_t res_id,
+diff --git a/src/proxy/proxy_renderer.h b/src/proxy/proxy_renderer.h
+index 827bbcf..0d2b8c7 100644
+--- a/src/proxy/proxy_renderer.h
++++ b/src/proxy/proxy_renderer.h
+@@ -7,7 +7,9 @@
+ #define PROXY_RENDERER_H
+ 
+ #include <stddef.h>
++#include <errno.h>
+ #include <stdint.h>
++#include <unistd.h>
+ 
+ struct iovec;
+ struct virgl_context;
+@@ -36,6 +38,11 @@ proxy_context_create(uint32_t ctx_id,
+                      size_t debug_len,
+                      const char *debug_name);
+ 
++int
++proxy_context_export_ahb_socket(struct virgl_context *base,
++                                uint32_t res_id,
++                                int sock_fd);
++
+ #else /* ENABLE_RENDER_SERVER */
+ 
+ static inline int
+@@ -70,6 +77,16 @@ proxy_context_create(UNUSED uint32_t ctx_id,
+    return NULL;
+ }
+ 
++static inline int
++proxy_context_export_ahb_socket(UNUSED struct virgl_context *base,
++                                UNUSED uint32_t res_id,
++                                int sock_fd)
++{
++   if (sock_fd >= 0)
++      close(sock_fd);
++   return -ENOTSUP;
++}
++
+ #endif /* ENABLE_RENDER_SERVER */
+ 
+ #endif /* PROXY_RENDERER_H */
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 4bf526a..0c24e32 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -187,6 +187,8 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
++   if (res->ahb_ref)
++      vkr_ahb_bo_release_ref(res->ahb_ref);
+    if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
+       munmap(res->u.data, res->size);
+    else if (res->u.fd >= 0)
+@@ -235,6 +237,8 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->ahb_ref = NULL;
++   res->ahb_is_2d = false;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -345,11 +349,31 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       return false;
+    }
+ 
++   if (mem->gbm_bo) {
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
++      if (res) {
++         res->ahb_ref = vkr_ahb_bo_acquire_ref(mem->gbm_bo);
++         res->ahb_is_2d = vkr_ahb_bo_is_2d_image(mem->gbm_bo);
++      }
++   }
++
+    *out_blob = blob;
+ 
+    return true;
+ }
+ 
++bool
++vkr_context_export_ahb_socket(struct vkr_context *ctx, uint32_t res_id, int sock_fd)
++{
++   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
++   if (!res || !res->ahb_ref || !res->ahb_is_2d) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return false;
++   }
++   return vkr_ahb_export_to_socket_async(res->ahb_ref, sock_fd);
++}
++
+ bool
+ vkr_context_create_resource(struct vkr_context *ctx,
+                             uint32_t res_id,
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 12541a7..350151d 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -32,6 +32,8 @@ struct vkr_resource {
+    } u;
+ 
+    size_t size;
++   void *ahb_ref;
++   bool ahb_is_2d;
+ };
+ 
+ enum vkr_context_validate_level {
+@@ -144,6 +146,9 @@ vkr_context_import_resource(struct vkr_context *ctx,
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
++bool
++vkr_context_export_ahb_socket(struct vkr_context *ctx, uint32_t res_id, int sock_fd);
++
+ static inline struct vkr_resource *
+ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 0077107..fd2cf58 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -334,13 +334,13 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
+-   mtx_destroy(&dev->object_mutex);
+-
+    if (!list_is_empty(&dev->objects)) {
+       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
+          vkr_device_object_destroy(ctx, dev, obj);
+    }
+ 
++   mtx_destroy(&dev->object_mutex);
++
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index eba6e7b..6d3bc22 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -8,6 +8,7 @@
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_image.h"
+ #include "vkr_physical_device.h"
+ #include "vrend_mode.h"
+ 
+@@ -230,6 +231,9 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
+ 
+ #include <android/hardware_buffer.h>
+ #include <dlfcn.h>
++#include <errno.h>
++#include <pthread.h>
++#include <unistd.h>
+ #include <vulkan/vulkan_android.h>
+ 
+ typedef struct native_handle {
+@@ -248,33 +252,184 @@ typedef struct native_handle {
+ 
+ typedef int (*pfnAHardwareBuffer_allocate)(const AHardwareBuffer_Desc *desc,
+                                            AHardwareBuffer **outBuffer);
++typedef void (*pfnAHardwareBuffer_acquire)(AHardwareBuffer *buffer);
+ typedef void (*pfnAHardwareBuffer_release)(AHardwareBuffer *buffer);
+ typedef const native_handle_t *(*pfnAHardwareBuffer_getNativeHandle)(
+    const AHardwareBuffer *buffer);
++typedef int (*pfnAHardwareBuffer_sendHandleToUnixSocket)(const AHardwareBuffer *buffer,
++                                                         int socketFd);
+ 
+-struct fake_gbm_bo {
+-   AHardwareBuffer *base;
++static struct {
+    void *handle;
+-   size_t size;
+    pfnAHardwareBuffer_allocate allocate;
++   pfnAHardwareBuffer_acquire acquire;
+    pfnAHardwareBuffer_release release;
+    pfnAHardwareBuffer_getNativeHandle getNativeHandle;
++   pfnAHardwareBuffer_sendHandleToUnixSocket sendHandleToUnixSocket;
++   bool ok;
++} vkr_ahb_api;
++
++static pthread_once_t vkr_ahb_once = PTHREAD_ONCE_INIT;
++
++static void
++vkr_ahb_init_api(void)
++{
++   vkr_ahb_api.handle = dlopen("libandroid.so", RTLD_NOW);
++   if (!vkr_ahb_api.handle)
++      return;
++#define LOAD_AHB(fn)                                                                     \
++   vkr_ahb_api.fn =                                                                      \
++      (pfnAHardwareBuffer_##fn)dlsym(vkr_ahb_api.handle, "AHardwareBuffer_" #fn);        \
++   if (!vkr_ahb_api.fn)                                                                  \
++      return;
++   LOAD_AHB(allocate)
++   LOAD_AHB(acquire)
++   LOAD_AHB(release)
++   LOAD_AHB(getNativeHandle)
++   LOAD_AHB(sendHandleToUnixSocket)
++#undef LOAD_AHB
++   vkr_ahb_api.ok = true;
++}
++
++static bool
++vkr_ahb_ensure_api(void)
++{
++   pthread_once(&vkr_ahb_once, vkr_ahb_init_api);
++   return vkr_ahb_api.ok;
++}
++
++struct fake_gbm_bo {
++   AHardwareBuffer *base;
++   size_t size;
++   bool is_2d_image;
++};
++
++struct vkr_ahb_send_args {
++   AHardwareBuffer *ahb;
++   int sock_fd;
+ };
+ 
++static void *
++vkr_ahb_send_thread(void *arg)
++{
++   struct vkr_ahb_send_args *a = arg;
++   uint8_t req = 0;
++   ssize_t n;
++   do {
++      n = read(a->sock_fd, &req, 1);
++   } while (n < 0 && errno == EINTR);
++   if (n == 1 && vkr_ahb_ensure_api()) {
++      int rc = vkr_ahb_api.sendHandleToUnixSocket(a->ahb, a->sock_fd);
++      if (rc != 0)
++         vkr_log("AHardwareBuffer_sendHandleToUnixSocket failed: %d", rc);
++   }
++   close(a->sock_fd);
++   if (vkr_ahb_ensure_api())
++      vkr_ahb_api.release(a->ahb);
++   free(a);
++   return NULL;
++}
++
++void *
++vkr_ahb_bo_acquire_ref(void *gbm_bo)
++{
++   struct fake_gbm_bo *bo = gbm_bo;
++   if (!bo || !bo->base || !vkr_ahb_ensure_api())
++      return NULL;
++   vkr_ahb_api.acquire(bo->base);
++   return bo->base;
++}
++
++bool
++vkr_ahb_bo_is_2d_image(void *gbm_bo)
++{
++   struct fake_gbm_bo *bo = gbm_bo;
++   return bo && bo->is_2d_image;
++}
++
++void
++vkr_ahb_bo_release_ref(void *ahb_ptr)
++{
++   if (ahb_ptr && vkr_ahb_ensure_api())
++      vkr_ahb_api.release((AHardwareBuffer *)ahb_ptr);
++}
++
++bool
++vkr_ahb_export_to_socket_async(void *ahb_ptr, int sock_fd)
++{
++   if (!ahb_ptr || sock_fd < 0 || !vkr_ahb_ensure_api()) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return false;
++   }
++   struct vkr_ahb_send_args *a = malloc(sizeof(*a));
++   if (!a) {
++      close(sock_fd);
++      return false;
++   }
++   vkr_ahb_api.acquire((AHardwareBuffer *)ahb_ptr);
++   a->ahb = (AHardwareBuffer *)ahb_ptr;
++   a->sock_fd = sock_fd;
++   pthread_t tid;
++   pthread_attr_t attr;
++   pthread_attr_init(&attr);
++   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++   int rc = pthread_create(&tid, &attr, vkr_ahb_send_thread, a);
++   pthread_attr_destroy(&attr);
++   if (rc != 0) {
++      vkr_ahb_api.release(a->ahb);
++      close(sock_fd);
++      free(a);
++      return false;
++   }
++   return true;
++}
++
++#ifndef VKR_AHB_FORMAT_B8G8R8A8_UNORM
++#define VKR_AHB_FORMAT_B8G8R8A8_UNORM 5 /* HAL_PIXEL_FORMAT_BGRA_8888 */
++#endif
++
++static uint32_t
++vkr_vk_format_to_ahb_format(VkFormat fmt)
++{
++   switch (fmt) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return VKR_AHB_FORMAT_B8G8R8A8_UNORM;
++   default:
++      return 0;
++   }
++}
++
+ static int
+ vkr_ahb_bo_get_fd(void *gbm_bo)
+ {
+    struct fake_gbm_bo *bo = gbm_bo;
++   if (!bo || !bo->base || !vkr_ahb_ensure_api())
++      return -1;
+ 
+-   const native_handle_t *bo_handle = bo->getNativeHandle(bo->base);
++   const native_handle_t *bo_handle = vkr_ahb_api.getNativeHandle(bo->base);
+    if (bo_handle) {
+-      for (int i = 0u; i < bo_handle->numFds; i++) {
+-         size_t size = lseek(bo_handle->data[i], 0, SEEK_END);
+-         if (size < bo->size)
++      int best_fd = -1;
++      off_t best_size = -1;
++      for (int i = 0; i < bo_handle->numFds; i++) {
++         off_t size = lseek(bo_handle->data[i], 0, SEEK_END);
++         if (!bo->is_2d_image && (size < 0 || (size_t)size < bo->size))
+             continue;
+-
+-         return os_dupfd_cloexec(bo_handle->data[i]);
++         if (bo->is_2d_image) {
++            if (size >= best_size) {
++               best_size = size;
++               best_fd = bo_handle->data[i];
++            }
++         } else {
++            return os_dupfd_cloexec(bo_handle->data[i]);
++         }
+       }
++      if (best_fd >= 0)
++         return os_dupfd_cloexec(best_fd);
+    }
+ 
+    return -1;
+@@ -287,9 +442,8 @@ vkr_ahb_bo_destroy(void *gbm_bo)
+    if (!bo)
+       return;
+ 
+-   if (bo->base)
+-      bo->release(bo->base);
+-   dlclose(bo->handle);
++   if (bo->base && vkr_ahb_ensure_api())
++      vkr_ahb_api.release(bo->base);
+    free(gbm_bo);
+ }
+ 
+@@ -299,27 +453,13 @@ vkr_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical
+                                      void **out_gbm_bo,
+                                      VkImportMemoryFdInfoKHR *out_fd_info)
+ {
+-   struct fake_gbm_bo *bo = malloc(sizeof(*bo));
++   if (!vkr_ahb_ensure_api())
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   struct fake_gbm_bo *bo = calloc(1, sizeof(*bo));
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   if ((bo->handle = dlopen("libandroid.so", RTLD_NOW)) != NULL) {
+-#define LOAD_SYMBOL(func)                                                                \
+-   if ((bo->func = (pfnAHardwareBuffer_##func)dlsym(                                     \
+-           bo->handle, "AHardwareBuffer_" #func)) == NULL) {                             \
+-      dlclose(bo->handle);                                                               \
+-      free(bo);                                                                          \
+-      return VK_ERROR_INITIALIZATION_FAILED;                                             \
+-   }
+-
+-      LOAD_SYMBOL(allocate)
+-      LOAD_SYMBOL(release)
+-      LOAD_SYMBOL(getNativeHandle)
+-#undef LOAD_SYMBOL
+-   } else {
+-      free(bo);
+-      return VK_ERROR_INITIALIZATION_FAILED;
+-   }
+    bo->size = alloc_info->allocationSize;
+ 
+    AHardwareBuffer_Desc bo_desc = {
+@@ -332,8 +472,58 @@ vkr_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical
+                AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
+    };
+ 
+-   if (bo->allocate(&bo_desc, &bo->base))
+-      goto error_free_bo;
++   const VkMemoryDedicatedAllocateInfo *ded_info = vkr_find_struct(
++      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   if (ded_info && ded_info->image != VK_NULL_HANDLE) {
++      struct vkr_image *img = vkr_image_from_handle(ded_info->image);
++      uint32_t ahb_fmt = img ? vkr_vk_format_to_ahb_format(img->format) : 0;
++      if (img && img->ahb_eligible && img->width > 0 && img->height > 0 && ahb_fmt != 0) {
++         bo_desc.width = img->width;
++         bo_desc.height = img->height;
++         bo_desc.layers = 1;
++         bo_desc.format = ahb_fmt;
++         bo_desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                         AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
++         bo->is_2d_image = true;
++      }
++   }
++
++   bool need_blob_fallback = false;
++   off_t best_size = -1;
++   if (vkr_ahb_api.allocate(&bo_desc, &bo->base) != 0) {
++      if (bo->is_2d_image)
++         need_blob_fallback = true;
++      else
++         goto error_free_bo;
++   } else if (bo->is_2d_image) {
++      /* Mali vkAllocateMemory rejects a 2D AHB smaller than allocationSize. */
++      const native_handle_t *h = vkr_ahb_api.getNativeHandle(bo->base);
++      if (h) {
++         for (int i = 0; i < h->numFds; i++) {
++            off_t sz = lseek(h->data[i], 0, SEEK_END);
++            if (sz > best_size)
++               best_size = sz;
++         }
++      }
++      if (best_size < 0 || (uint64_t)best_size < bo->size) {
++         vkr_ahb_api.release(bo->base);
++         bo->base = NULL;
++         need_blob_fallback = true;
++      }
++   }
++
++   if (need_blob_fallback) {
++      bo->is_2d_image = false;
++      bo_desc.width = alloc_info->allocationSize;
++      bo_desc.height = 1;
++      bo_desc.layers = 1;
++      bo_desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
++      bo_desc.usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
++                      AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
++                      AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
++      if (vkr_ahb_api.allocate(&bo_desc, &bo->base))
++         goto error_free_bo;
++   }
+ 
+    VkImportAndroidHardwareBufferInfoANDROID *out_hwb_info = (void *)out_fd_info;
+    *out_gbm_bo = bo;
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 6e4e12e..d01cc2e 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -45,4 +45,16 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                               uint32_t blob_flags,
+                               struct virgl_context_blob *out_blob);
+ 
++void *
++vkr_ahb_bo_acquire_ref(void *gbm_bo);
++
++bool
++vkr_ahb_bo_is_2d_image(void *gbm_bo);
++
++void
++vkr_ahb_bo_release_ref(void *ahb_ptr);
++
++bool
++vkr_ahb_export_to_socket_async(void *ahb_ptr, int sock_fd);
++
+ #endif /* VKR_DEVICE_MEMORY_H */
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index dc4f4ba..9fc01ae 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -44,7 +44,33 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+-   image_info->tiling = VK_IMAGE_TILING_LINEAR;
++   const bool wants_mod = image_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   const bool ahb_fmt_ok = image_info->format == VK_FORMAT_R8G8B8A8_UNORM ||
++                           image_info->format == VK_FORMAT_R8G8B8A8_SRGB ||
++                           image_info->format == VK_FORMAT_B8G8R8A8_UNORM ||
++                           image_info->format == VK_FORMAT_B8G8R8A8_SRGB;
++   const bool ahb_2d = image_info->imageType == VK_IMAGE_TYPE_2D &&
++                       image_info->extent.depth == 1 &&
++                       image_info->mipLevels == 1 &&
++                       image_info->arrayLayers == 1 &&
++                       image_info->samples == VK_SAMPLE_COUNT_1_BIT &&
++                       ahb_fmt_ok;
++   if (ahb_2d && (wants_mod || image_info->tiling == VK_IMAGE_TILING_OPTIMAL))
++      image_info->tiling = VK_IMAGE_TILING_OPTIMAL;
++   else
++      image_info->tiling = VK_IMAGE_TILING_LINEAR;
+    }
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (img && args->ret == VK_SUCCESS && args->pCreateInfo) {
++      const VkImageCreateInfo *ci = args->pCreateInfo;
++      img->width = ci->extent.width;
++      img->height = ci->extent.height;
++      img->format = ci->format;
++      img->ahb_eligible = ci->imageType == VK_IMAGE_TYPE_2D &&
++                          ci->extent.depth == 1 &&
++                          ci->mipLevels == 1 &&
++                          ci->arrayLayers == 1 &&
++                          ci->samples == VK_SAMPLE_COUNT_1_BIT &&
++                          ci->tiling == VK_IMAGE_TILING_OPTIMAL;
++   }
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a9800..198c76b 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,10 @@
+ 
+ struct vkr_image {
+    struct vkr_object base;
++   uint32_t width;
++   uint32_t height;
++   VkFormat format;
++   bool ahb_eligible;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+index ecc22fa..d3c37d4 100644
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -89,6 +89,8 @@ fail:
+ void
+ vkr_library_unload(struct vulkan_library *lib)
+ {
++   if (g_vrend_android_mode)
++      return;
+    if (lib->handle) {
+       dlclose(lib->handle);
+       lib->GetInstanceProcAddr = NULL;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 64f94ab..6e4c01d 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -209,13 +209,18 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    };
+ 
+    if (physical_dev->EXT_external_memory_dma_buf) {
+-      info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+-      vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
+-      physical_dev->is_dma_buf_fd_export_supported =
+-         (props.externalMemoryProperties.externalMemoryFeatures &
+-          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+-         (props.externalMemoryProperties.exportFromImportedHandleTypes &
+-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++      if (g_vrend_android_mode) {
++         /* Mali Android exposes DMA_BUF as import-only; vkr allocates AHB internally. */
++         physical_dev->is_dma_buf_fd_export_supported = true;
++      } else {
++         info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++         vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
++         physical_dev->is_dma_buf_fd_export_supported =
++            (props.externalMemoryProperties.externalMemoryFeatures &
++             VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++            (props.externalMemoryProperties.exportFromImportedHandleTypes &
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++      }
+    }
+ 
+    if (physical_dev->KHR_external_memory_fd) {
+@@ -754,20 +759,39 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    if (g_vrend_android_mode) {
+-   VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info = vkr_find_struct(
+-      args->pImageFormatInfo->pNext,
+-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+-   if (mod_info) {
+-      VkBaseInStructure *prev_of_mod_info = vkr_find_prev_struct(
+-         args->pImageFormatInfo,
++      VkPhysicalDeviceImageFormatInfo2 *img_info =
++         (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
++      if (img_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++         img_info->tiling = VK_IMAGE_TILING_LINEAR;
++      VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info = vkr_find_struct(
++         img_info->pNext,
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+-      prev_of_mod_info->pNext = mod_info->pNext;
+-   }
++      if (mod_info) {
++         VkBaseInStructure *prev_of_mod_info = vkr_find_prev_struct(
++            img_info,
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++         prev_of_mod_info->pNext = mod_info->pNext;
++      }
+    }
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++
++   if (g_vrend_android_mode && args->ret == VK_SUCCESS) {
++      VkExternalImageFormatProperties *ext_props = vkr_find_struct(
++         args->pImageFormatProperties->pNext,
++         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++      if (ext_props) {
++         ext_props->externalMemoryProperties.externalMemoryFeatures |=
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++         ext_props->externalMemoryProperties.exportFromImportedHandleTypes |=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         ext_props->externalMemoryProperties.compatibleHandleTypes |=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++   }
+ }
+ 
+ static void
+@@ -796,6 +820,16 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
++   if (g_vrend_android_mode &&
++       args->pExternalBufferInfo->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++      VkExternalMemoryProperties *mp =
++         &args->pExternalBufferProperties->externalMemoryProperties;
++      mp->externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      mp->exportFromImportedHandleTypes |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      mp->compatibleHandleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   }
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index c43a96e..8a4db43 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_common.h"
++#include <unistd.h>
+ 
+ #include "venus-protocol/vn_protocol_renderer_info.h"
+ #include "virtgpu_drm.h"
+@@ -238,3 +239,15 @@ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+    if (ctx)
+       vkr_context_destroy_resource(ctx, res_id);
+ }
++
++bool
++vkr_renderer_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd)
++{
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   if (!ctx) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return false;
++   }
++   return vkr_context_export_ahb_socket(ctx, res_id, sock_fd);
++}
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index be3ae04..8488ef7 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -74,4 +74,7 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+ void
+ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
++bool
++vkr_renderer_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd);
++
+ #endif /* VKR_RENDERER_H */
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 79717fc..7daa6ae 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1396,6 +1396,18 @@ int virgl_renderer_resource_get_map_info(uint32_t res_handle, uint32_t *map_info
+    return 0;
+ }
+ 
++int
++virgl_renderer_resource_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd)
++{
++   struct virgl_context *ctx = virgl_context_lookup(ctx_id);
++   if (!ctx || sock_fd < 0) {
++      if (sock_fd >= 0)
++         close(sock_fd);
++      return -EINVAL;
++   }
++   return proxy_context_export_ahb_socket(ctx, res_id, sock_fd);
++}
++
+ int
+ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
+ {
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 0bcafef..b5cd0c3 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -439,6 +439,9 @@ VIRGL_EXPORT int virgl_renderer_resource_get_map_info(uint32_t res_handle, uint3
+ VIRGL_EXPORT int
+ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd);
+ 
++VIRGL_EXPORT int
++virgl_renderer_resource_export_ahb_socket(uint32_t ctx_id, uint32_t res_id, int sock_fd);
++
+ struct virgl_renderer_resource_import_blob_args
+ {
+    uint32_t res_handle;
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+index b2708a2..73529f6 100644
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -112,6 +112,7 @@ int vtest_drm_sync_timeline_wait(uint32_t length_dw);
+ int vtest_drm_sync_query(uint32_t length_dw);
+ int vtest_drm_sync_transfer(uint32_t length_dw);
+ int vtest_resource_export_fd(uint32_t length_dw);
++int vtest_resource_export_ahb_socket(uint32_t length_dw);
+ 
+ void vtest_set_max_length(uint32_t length);
+ 
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+index cc51b9a..5c8bb32 100644
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -93,6 +93,7 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++#define VCMD_RESOURCE_EXPORT_AHB_SOCKET 39
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -349,4 +350,9 @@ struct vcmd_submit_cmd2_batch {
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++#define VCMD_RESOURCE_EXPORT_AHB_SOCKET_SIZE 1
++#define VCMD_RESOURCE_EXPORT_AHB_SOCKET_RES_HANDLE 0
++/* req sock fd */
++/* rsp status (0 = ok, non-zero = errno) */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+index ba4feb1..e212182 100644
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -3053,6 +3053,30 @@ out:
+    return ret;
+ }
+ 
++int vtest_resource_export_ahb_socket(UNUSED uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[VCMD_RESOURCE_EXPORT_AHB_SOCKET_SIZE];
++   uint32_t resp_buf[VTEST_HDR_SIZE + 1];
++   int ret, sock_fd;
++
++   ret = ctx->input->read(ctx->input, &req, sizeof(req));
++   if (ret != sizeof(req))
++      return -1;
++
++   sock_fd = vtest_receive_fd(ctx->input->data.fd);
++   if (sock_fd < 0)
++      return -1;
++
++   ret = virgl_renderer_resource_export_ahb_socket(
++      ctx->ctx_id, req[VCMD_RESOURCE_EXPORT_AHB_SOCKET_RES_HANDLE], sock_fd);
++
++   resp_buf[VTEST_CMD_LEN] = 1;
++   resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_EXPORT_AHB_SOCKET;
++   resp_buf[VTEST_CMD_DATA_START] = (uint32_t)(ret < 0 ? -ret : ret);
++   return vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++}
++
+ void vtest_set_max_length(uint32_t length)
+ {
+    renderer.max_length = length;
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index fbf8eb7..eeffd45 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -788,6 +788,7 @@ static const struct vtest_command {
+    HANDLER(DRM_SYNC_TRANSFER,           drm_sync_transfer,         true   ),
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
++   HANDLER(RESOURCE_EXPORT_AHB_SOCKET,  resource_export_ahb_socket, true  ),
+ };
+ 
+ static int vtest_client_dispatch_commands(struct vtest_client *client)

@@ -1,0 +1,7 @@
+.src-ref/
+build/
+build-*/
+install-*/
+*.tar.gz
+*.tar.xz
+*.log

@@ -1,0 +1,549 @@
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -19,6 +19,8 @@
+ 
+ struct vkr_image_view {
+    struct vkr_object base;
++   VkImage host_image;
++   bool is_ahb;
+ };
+ VKR_DEFINE_OBJECT_CAST(image_view, VK_OBJECT_TYPE_IMAGE_VIEW, VkImageView)
+ 
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -32,30 +32,62 @@
+     * situation because the app does not consider the memory external.
+     */
+ 
++   VkExternalMemoryImageCreateInfo local_ext_info = { 0 };
++   bool is_ahb_ext = false;
+    if (g_vrend_android_mode) {
+-   VkExternalMemoryImageCreateInfo *handle_info = vkr_find_struct(
+-      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+-   if (handle_info) {
+-      VkBaseInStructure *prev_of_handle_info = vkr_find_prev_struct(
+-         args->pCreateInfo, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+-      prev_of_handle_info->pNext = handle_info->pNext;
+-   }
+-   VkImageCreateInfo *image_info = (void *)args->pCreateInfo;
+-   const bool wants_mod = image_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+-   const bool ahb_fmt_ok = image_info->format == VK_FORMAT_R8G8B8A8_UNORM ||
+-                           image_info->format == VK_FORMAT_R8G8B8A8_SRGB ||
+-                           image_info->format == VK_FORMAT_B8G8R8A8_UNORM ||
+-                           image_info->format == VK_FORMAT_B8G8R8A8_SRGB;
+-   const bool ahb_2d = image_info->imageType == VK_IMAGE_TYPE_2D &&
+-                       image_info->extent.depth == 1 &&
+-                       image_info->mipLevels == 1 &&
+-                       image_info->arrayLayers == 1 &&
+-                       image_info->samples == VK_SAMPLE_COUNT_1_BIT &&
+-                       ahb_fmt_ok;
+-   if (ahb_2d && (wants_mod || image_info->tiling == VK_IMAGE_TILING_OPTIMAL))
+-      image_info->tiling = VK_IMAGE_TILING_OPTIMAL;
+-   else
+-      image_info->tiling = VK_IMAGE_TILING_LINEAR;
++      VkImageCreateInfo *image_info = (void *)args->pCreateInfo;
++      VkExternalMemoryImageCreateInfo *handle_info = vkr_find_struct(
++         image_info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++      const bool wants_mod = image_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++      const bool ahb_fmt_ok = image_info->format == VK_FORMAT_R8G8B8A8_UNORM ||
++                              image_info->format == VK_FORMAT_R8G8B8A8_SRGB ||
++                              image_info->format == VK_FORMAT_B8G8R8A8_UNORM ||
++                              image_info->format == VK_FORMAT_B8G8R8A8_SRGB;
++      const bool ahb_2d = image_info->imageType == VK_IMAGE_TYPE_2D &&
++                          image_info->extent.depth == 1 &&
++                          image_info->mipLevels == 1 &&
++                          image_info->arrayLayers == 1 &&
++                          image_info->samples == VK_SAMPLE_COUNT_1_BIT &&
++                          ahb_fmt_ok;
++
++      VkBaseInStructure *mod_list = vkr_find_struct(
++         image_info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++      if (mod_list) {
++         VkBaseInStructure *prev = vkr_find_prev_struct(
++            image_info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++         prev->pNext = mod_list->pNext;
++      }
++      VkBaseInStructure *mod_expl = vkr_find_struct(
++         image_info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++      if (mod_expl) {
++         VkBaseInStructure *prev = vkr_find_prev_struct(
++            image_info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++         prev->pNext = mod_expl->pNext;
++      }
++
++      if (ahb_2d && (wants_mod || handle_info != NULL)) {
++         image_info->tiling = VK_IMAGE_TILING_OPTIMAL;
++         if (handle_info) {
++            handle_info->handleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++         } else {
++            local_ext_info = (VkExternalMemoryImageCreateInfo){
++               .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++               .pNext = image_info->pNext,
++               .handleTypes =
++                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++            };
++            image_info->pNext = &local_ext_info;
++         }
++         is_ahb_ext = true;
++      } else {
++         if (handle_info) {
++            VkBaseInStructure *prev_of_handle_info = vkr_find_prev_struct(
++               image_info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++            prev_of_handle_info->pNext = handle_info->pNext;
++         }
++         image_info->tiling = VK_IMAGE_TILING_LINEAR;
++      }
+    }
+ 
+    struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
+@@ -64,12 +96,7 @@
+       img->width = ci->extent.width;
+       img->height = ci->extent.height;
+       img->format = ci->format;
+-      img->ahb_eligible = ci->imageType == VK_IMAGE_TYPE_2D &&
+-                          ci->extent.depth == 1 &&
+-                          ci->mipLevels == 1 &&
+-                          ci->arrayLayers == 1 &&
+-                          ci->samples == VK_SAMPLE_COUNT_1_BIT &&
+-                          ci->tiling == VK_IMAGE_TILING_OPTIMAL;
++      img->ahb_eligible = is_ahb_ext;
+    }
+ }
+ 
+@@ -86,10 +113,17 @@
+    struct vn_command_vkGetImageMemoryRequirements *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->image);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   if (g_vrend_android_mode && img && img->ahb_eligible && args->pMemoryRequirements) {
++      if (args->pMemoryRequirements->size == 0)
++         args->pMemoryRequirements->size = (VkDeviceSize)img->width * img->height * 4u;
++      if (args->pMemoryRequirements->alignment == 0)
++         args->pMemoryRequirements->alignment = 4096u;
++   }
+ }
+ 
+ static void
+@@ -98,10 +132,18 @@
+    struct vn_command_vkGetImageMemoryRequirements2 *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = args->pInfo ? vkr_image_from_handle(args->pInfo->image) : NULL;
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   if (g_vrend_android_mode && img && img->ahb_eligible && args->pMemoryRequirements) {
++      VkMemoryRequirements *mr = &args->pMemoryRequirements->memoryRequirements;
++      if (mr->size == 0)
++         mr->size = (VkDeviceSize)img->width * img->height * 4u;
++      if (mr->alignment == 0)
++         mr->alignment = 4096u;
++   }
+ }
+ 
+ static void
+@@ -156,13 +198,32 @@
+ }
+ 
+ static void
++vkr_ahb_fill_subresource_layout(const struct vkr_image *img, VkSubresourceLayout *out)
++{
++   /* Mali segfaults inside vkGetImageSubresourceLayout on OPTIMAL AHB images. */
++   const VkDeviceSize row_pitch = (VkDeviceSize)((img->width + 15u) & ~15u) * 4u;
++   *out = (VkSubresourceLayout){
++      .offset = 0,
++      .size = row_pitch * img->height,
++      .rowPitch = row_pitch,
++      .arrayPitch = row_pitch * img->height,
++      .depthPitch = row_pitch * img->height,
++   };
++}
++
++static void
+ vkr_dispatch_vkGetImageSubresourceLayout(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetImageSubresourceLayout *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->image);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (g_vrend_android_mode && img && img->ahb_eligible && args->pLayout) {
++      vkr_ahb_fill_subresource_layout(img, args->pLayout);
++      return;
++   }
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                  args->pLayout);
+@@ -174,8 +235,13 @@
+    struct vn_command_vkGetImageSubresourceLayout2 *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->image);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (g_vrend_android_mode && img && img->ahb_eligible && args->pLayout) {
++      vkr_ahb_fill_subresource_layout(img, &args->pLayout->subresourceLayout);
++      return;
++   }
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
+    vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+                                   args->pLayout);
+@@ -216,7 +282,13 @@
+ vkr_dispatch_vkCreateImageView(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCreateImageView *args)
+ {
+-   vkr_image_view_create_and_add(dispatch->data, args);
++   struct vkr_image *img =
++      args->pCreateInfo ? vkr_image_from_handle(args->pCreateInfo->image) : NULL;
++   struct vkr_image_view *view = vkr_image_view_create_and_add(dispatch->data, args);
++   if (view && args->ret == VK_SUCCESS && img) {
++      view->host_image = img->base.handle.image;
++      view->is_ahb = img->ahb_eligible;
++   }
+ }
+ 
+ static void
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -448,8 +448,8 @@
+ }
+ 
+ static VkResult
+-vkr_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical_dev,
+-                                     const VkMemoryAllocateInfo *alloc_info,
++vkr_get_fd_info_from_allocation_info(struct vkr_device *dev,
++                                     VkMemoryAllocateInfo *alloc_info,
+                                      void **out_gbm_bo,
+                                      VkImportMemoryFdInfoKHR *out_fd_info)
+ {
+@@ -496,7 +496,26 @@
+       else
+          goto error_free_bo;
+    } else if (bo->is_2d_image) {
+-      /* Mali vkAllocateMemory rejects a 2D AHB smaller than allocationSize. */
++      VkDeviceSize ahb_size = bo->size;
++      uint32_t ahb_mt = alloc_info->memoryTypeIndex;
++      bool has_ahbp = false;
++      PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_props =
++         (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
++            dev->physical_device->proc_table.GetDeviceProcAddr(
++               dev->base.handle.device, "vkGetAndroidHardwareBufferPropertiesANDROID");
++      VkAndroidHardwareBufferPropertiesANDROID ahbp = {
++         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++      };
++      if (get_ahb_props &&
++          get_ahb_props(dev->base.handle.device, bo->base, &ahbp) == VK_SUCCESS &&
++          ahbp.allocationSize > 0 && ahbp.memoryTypeBits != 0) {
++         uint32_t mt = (uint32_t)__builtin_ctz(ahbp.memoryTypeBits);
++         if (mt < dev->physical_device->memory_properties.memoryTypeCount) {
++            ahb_size = ahbp.allocationSize;
++            ahb_mt = mt;
++            has_ahbp = true;
++         }
++      }
+       const native_handle_t *h = vkr_ahb_api.getNativeHandle(bo->base);
+       if (h) {
+          for (int i = 0; i < h->numFds; i++) {
+@@ -505,10 +524,14 @@
+                best_size = sz;
+          }
+       }
+-      if (best_size < 0 || (uint64_t)best_size < bo->size) {
++      if (best_size < 0 || (uint64_t)best_size < ahb_size) {
+          vkr_ahb_api.release(bo->base);
+          bo->base = NULL;
+          need_blob_fallback = true;
++      } else if (has_ahbp) {
++         alloc_info->allocationSize = ahb_size;
++         alloc_info->memoryTypeIndex = ahb_mt;
++         bo->size = ahb_size;
+       }
+    }
+ 
+@@ -683,7 +706,7 @@
+ 
+       prev_of_export_info->pNext = export_info->pNext;
+ 
+-      args->ret = vkr_get_fd_info_from_allocation_info(physical_dev, alloc_info, &gbm_bo,
++      args->ret = vkr_get_fd_info_from_allocation_info(dev, alloc_info, &gbm_bo,
+                                                        &local_import_info);
+       if (args->ret != VK_SUCCESS)
+          return;
+@@ -712,7 +735,9 @@
+    mem->udmabuf_fd = udmabuf_fd;
+    mem->gbm_bo = gbm_bo;
+    mem->allocation_size = alloc_info->allocationSize;
+-   mem->memory_type_index = mem_type_index;
++   mem->memory_type_index = (g_vrend_android_mode && gbm_bo)
++                               ? alloc_info->memoryTypeIndex
++                               : mem_type_index;
+ }
+ 
+ static void
+--- a/src/venus/vkr_render_pass.h
++++ b/src/venus/vkr_render_pass.h
+@@ -8,13 +8,18 @@
+ 
+ #include "vkr_common.h"
+ 
++#define VKR_MAX_AHB_PRESENT_IMAGES 8
++
+ struct vkr_render_pass {
+    struct vkr_object base;
++   uint32_t present_mask;
+ };
+ VKR_DEFINE_OBJECT_CAST(render_pass, VK_OBJECT_TYPE_RENDER_PASS, VkRenderPass)
+ 
+ struct vkr_framebuffer {
+    struct vkr_object base;
++   VkImage ahb_images[VKR_MAX_AHB_PRESENT_IMAGES];
++   uint32_t ahb_mask;
+ };
+ VKR_DEFINE_OBJECT_CAST(framebuffer, VK_OBJECT_TYPE_FRAMEBUFFER, VkFramebuffer)
+ 
+--- a/src/venus/vkr_render_pass.c
++++ b/src/venus/vkr_render_pass.c
+@@ -5,13 +5,27 @@
+ 
+ #include "vkr_render_pass.h"
+ 
++#include "vkr_image.h"
+ #include "vkr_render_pass_gen.h"
+ 
+ static void
+ vkr_dispatch_vkCreateRenderPass(struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkCreateRenderPass *args)
+ {
+-   vkr_render_pass_create_and_add(dispatch->data, args);
++   uint32_t present_mask = 0;
++   if (args->pCreateInfo) {
++      uint32_t cnt = args->pCreateInfo->attachmentCount;
++      if (cnt > VKR_MAX_AHB_PRESENT_IMAGES)
++         cnt = VKR_MAX_AHB_PRESENT_IMAGES;
++      for (uint32_t i = 0; i < cnt; i++) {
++         if (args->pCreateInfo->pAttachments[i].finalLayout ==
++             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
++            present_mask |= (1u << i);
++      }
++   }
++   struct vkr_render_pass *pass = vkr_render_pass_create_and_add(dispatch->data, args);
++   if (pass && args->ret == VK_SUCCESS)
++      pass->present_mask = present_mask;
+ }
+ 
+ static void
+@@ -37,6 +51,17 @@
+       return;
+    }
+ 
++   pass->present_mask = 0;
++   if (args->pCreateInfo) {
++      uint32_t cnt = args->pCreateInfo->attachmentCount;
++      if (cnt > VKR_MAX_AHB_PRESENT_IMAGES)
++         cnt = VKR_MAX_AHB_PRESENT_IMAGES;
++      for (uint32_t i = 0; i < cnt; i++) {
++         if (args->pCreateInfo->pAttachments[i].finalLayout ==
++             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
++            pass->present_mask |= (1u << i);
++      }
++   }
+    vkr_device_add_object(ctx, dev, &pass->base);
+ }
+ 
+@@ -75,7 +100,26 @@
+ vkr_dispatch_vkCreateFramebuffer(struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCreateFramebuffer *args)
+ {
+-   vkr_framebuffer_create_and_add(dispatch->data, args);
++   VkImage ahb_imgs[VKR_MAX_AHB_PRESENT_IMAGES] = { 0 };
++   uint32_t ahb_mask = 0;
++   if (args->pCreateInfo && args->pCreateInfo->pAttachments) {
++      uint32_t cnt = args->pCreateInfo->attachmentCount;
++      if (cnt > VKR_MAX_AHB_PRESENT_IMAGES)
++         cnt = VKR_MAX_AHB_PRESENT_IMAGES;
++      for (uint32_t i = 0; i < cnt; i++) {
++         struct vkr_image_view *v =
++            vkr_image_view_from_handle(args->pCreateInfo->pAttachments[i]);
++         if (v && v->is_ahb) {
++            ahb_imgs[i] = v->host_image;
++            ahb_mask |= (1u << i);
++         }
++      }
++   }
++   struct vkr_framebuffer *fb = vkr_framebuffer_create_and_add(dispatch->data, args);
++   if (fb && args->ret == VK_SUCCESS && ahb_mask != 0) {
++      memcpy(fb->ahb_images, ahb_imgs, sizeof(ahb_imgs));
++      fb->ahb_mask = ahb_mask;
++   }
+ }
+ 
+ static void
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -21,6 +21,8 @@
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++   VkImage pending_ahb[8];
++   uint32_t pending_ahb_count;
+ };
+ VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
+ 
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -6,6 +6,9 @@
+ #include "vkr_command_buffer.h"
+ 
+ #include "vkr_command_buffer_gen.h"
++#include "vkr_image.h"
++#include "vkr_render_pass.h"
++#include "vrend_mode.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -444,6 +447,19 @@
+ vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdPipelineBarrier *args)
+ {
++   if (g_vrend_android_mode && args->pImageMemoryBarriers) {
++      VkImageMemoryBarrier *bars = (VkImageMemoryBarrier *)args->pImageMemoryBarriers;
++      for (uint32_t i = 0; i < args->imageMemoryBarrierCount; i++) {
++         struct vkr_image *img = vkr_image_from_handle(bars[i].image);
++         if (img && img->ahb_eligible &&
++             bars[i].newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
++             bars[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED) {
++            bars[i].srcQueueFamilyIndex = 0;
++            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++            bars[i].dstAccessMask = 0;
++         }
++      }
++   }
+    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
+                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
+                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
+@@ -498,9 +514,67 @@
+ }
+ 
+ static void
++vkr_ahb_release_pending(struct vkr_command_buffer *cmd)
++{
++   if (!g_vrend_android_mode || !cmd || cmd->pending_ahb_count == 0)
++      return;
++   VkImageMemoryBarrier bars[VKR_MAX_AHB_PRESENT_IMAGES];
++   const uint32_t cnt = cmd->pending_ahb_count;
++   for (uint32_t i = 0; i < cnt; i++) {
++      bars[i] = (VkImageMemoryBarrier){
++         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++         .dstAccessMask = 0,
++         .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .srcQueueFamilyIndex = 0,
++         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++         .image = cmd->pending_ahb[i],
++         .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .levelCount = 1,
++            .layerCount = 1,
++         },
++      };
++   }
++   cmd->device->proc_table.CmdPipelineBarrier(
++      cmd->base.handle.command_buffer,
++      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++      0, 0, NULL, 0, NULL, cnt, bars);
++   cmd->pending_ahb_count = 0;
++}
++
++static void
++vkr_ahb_track_render_pass(struct vkr_command_buffer *cmd,
++                          const VkRenderPassBeginInfo *begin_info)
++{
++   if (!cmd)
++      return;
++   cmd->pending_ahb_count = 0;
++   if (!g_vrend_android_mode || !begin_info)
++      return;
++   struct vkr_render_pass *pass = vkr_render_pass_from_handle(begin_info->renderPass);
++   struct vkr_framebuffer *fb = vkr_framebuffer_from_handle(begin_info->framebuffer);
++   if (!pass || !fb)
++      return;
++   uint32_t mask = pass->present_mask & fb->ahb_mask;
++   uint32_t cnt = 0;
++   while (mask) {
++      uint32_t idx = (uint32_t)__builtin_ctz(mask);
++      mask &= mask - 1u;
++      if (idx < VKR_MAX_AHB_PRESENT_IMAGES)
++         cmd->pending_ahb[cnt++] = fb->ahb_images[idx];
++   }
++   cmd->pending_ahb_count = cnt;
++}
++
++static void
+ vkr_dispatch_vkCmdBeginRenderPass(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdBeginRenderPass *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   vkr_ahb_track_render_pass(cmd, args->pRenderPassBegin);
+    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
+ }
+ 
+@@ -515,7 +589,9 @@
+ vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkCmdEndRenderPass *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    VKR_CMD_CALL(CmdEndRenderPass, args);
++   vkr_ahb_release_pending(cmd);
+ }
+ 
+ static void
+@@ -546,6 +622,8 @@
+ vkr_dispatch_vkCmdBeginRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCmdBeginRenderPass2 *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   vkr_ahb_track_render_pass(cmd, args->pRenderPassBegin);
+    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
+                 args->pSubpassBeginInfo);
+ }
+@@ -561,7 +639,9 @@
+ vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCmdEndRenderPass2 *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
++   vkr_ahb_release_pending(cmd);
+ }
+ 
+ static void
+@@ -811,6 +891,21 @@
+ vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
+                                    struct vn_command_vkCmdPipelineBarrier2 *args)
+ {
++   if (g_vrend_android_mode && args->pDependencyInfo &&
++       args->pDependencyInfo->pImageMemoryBarriers) {
++      VkImageMemoryBarrier2 *bars =
++         (VkImageMemoryBarrier2 *)args->pDependencyInfo->pImageMemoryBarriers;
++      for (uint32_t i = 0; i < args->pDependencyInfo->imageMemoryBarrierCount; i++) {
++         struct vkr_image *img = vkr_image_from_handle(bars[i].image);
++         if (img && img->ahb_eligible &&
++             bars[i].newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
++             bars[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED) {
++            bars[i].srcQueueFamilyIndex = 0;
++            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++            bars[i].dstAccessMask = 0;
++         }
++      }
++   }
+    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
+ }
+ 
