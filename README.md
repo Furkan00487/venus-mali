@@ -81,3 +81,15 @@ export VN_PERF=no_fence_feedback,no_semaphore_feedback,no_event_feedback,no_quer
   - Adds `export_ahb_socket` callback across `vn_renderer`, `vn_renderer_vtest`, `vn_wsi`, `wsi_device`, and `wsi_common_x11`.
   - Detects Termux:X11 modifiers (`1255`, `1256`, `1257`) and bridges a `socketpair()` to `xcb_dri3_pixmap_from_buffers()`.
 - `poc/` — standalone PRoot glibc <-> Termux Bionic `socketpair` + `AHardwareBuffer_sendHandleToUnixSocket` verification programs.
+
+## License
+
+Original patches (`0100`, `0101`, `patches/mesa/0001`), scripts, workflows, and `poc/` programs in this repository are licensed under the [MIT License](LICENSE).
+
+Third-party components and patches retain their upstream licenses:
+
+- **Mesa 3D (`26.2.8`):** MIT (and compatible permissive licenses; see https://docs.mesa3d.org/license.html).
+- **`virglrenderer` (`1.3.0`):** MIT.
+- **`patches/virglrenderer-termux/`:** Pinned from `termux/termux-packages` `packages/virglrenderer` (`1.3.0-3`), licensed under MIT per `termux-packages` `LICENSE.md`.
+  - `0008-impl-dxtn-s3tc-texture-decompression.patch` embeds `gl4es-decompress.c` (MIT; Copyright (C) 2009 Benjamin Dobell, Glass Echidna; Copyright (c) 2012 Matthäus G. "Anteru" Chajdas).
+  - `0011-use-android-vulkan.patch` is derived from `xMeM/termux-packages`.
